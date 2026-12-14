@@ -109,9 +109,25 @@ function cleanCos(c) {
   };
 }
 
+/* ---------------- VIP list (admin-managed by username) ----------------
+   VIP players get a mini panel in online matches: god mode (enforced here), infinite ammo / flight (client side),
+   and may host ONE "VIP Event" (key rain) at a time. Saved to vips.json (ephemeral on free Render disks).
+   NOTE: names are not authenticated in this game, so anyone could type a VIP's name; fine for friends, not for strangers. */
+const VIP_FILE = path.join(__dirname, 'vips.json');
+let VIPS = new Map();
+try { const a = JSON.parse(fs.readFileSync(VIP_FILE, 'utf8')); if (Array.isArray(a)) a.slice(0, 200).forEach((v) => { if (v && typeof v.name === 'string' && v.name) VIPS.set(v.name.toLowerCase(), { name: v.name.slice(0, 14), gifted: !!v.gifted }); }); } catch (e) { VIPS = new Map(); }
+let vipTimer = null;
+const saveVips = () => { clearTimeout(vipTimer); vipTimer = setTimeout(() => { try { fs.writeFileSync(VIP_FILE, JSON.stringify([...VIPS.values()])); } catch (e) { /* read-only disk: memory only */ } }, 600); };
+const VIP_GIFT = 500000, isVipName = (n) => VIPS.has(String(n || '').toLowerCase());
+function vipStatus(socket, p) {
+  if (!socket || !p) return; let gift = 0; const v = VIPS.get(p.name.toLowerCase());
+  if (p.vip && v && !v.gifted) { v.gifted = true; gift = VIP_GIFT; saveVips(); }
+  socket.emit('vipStatus', { vip: !!p.vip, gift });
+}
+
 function newPlayer(socket, name, team, loadout, cos) {
   return {
-    id: socket.id, name: cleanName(name), team, loadout: cleanLoadout(loadout), cos: cleanCos(cos), lb: socket.data.lb || null, vipUntil: 0,
+    id: socket.id, name: cleanName(name), vip: isVipName(cleanName(name)), team, loadout: cleanLoadout(loadout), cos: cleanCos(cos), lb: socket.data.lb || null, vipUntil: 0,
     hp: 100, alive: true, god: false, kills: 0, deaths: 0, dmg: 0,
     x: 0, y: 0, z: 0, yaw: 0, pitch: 0, w: 0, f: 0,
     bucket: {}, // per-weapon token bucket {tokens,last}
@@ -360,6 +376,7 @@ io.on('connection', (socket) => {
     socket.join(code);
     socket.data.room = code;
     cb({ ok: true, id: socket.id, room: publicRoom(r) });
+    vipStatus(socket, r.players.get(socket.id));
   });
 
   socket.on('join', (data, cb) => {
@@ -375,6 +392,7 @@ io.on('connection', (socket) => {
     socket.join(code);
     socket.data.room = code;
     cb({ ok: true, id: socket.id, room: publicRoom(r) });
+    vipStatus(socket, r.players.get(socket.id));
     emitRoom(r);
   });
 
@@ -466,6 +484,19 @@ io.on('connection', (socket) => {
   socket.on('unbrowse', () => socket.leave('__browser'));
   socket.on('identify', (d) => { if (d && d.token && String(d.token).length >= 8 && String(d.token).length <= 80) socket.data.lb = gHash(d.token); });
   socket.on('lbGet', (d, cb) => { if (typeof cb !== 'function') return; cb(lbBoards(d && d.token ? gHash(d.token) : '')); });
+  /* --- VIP list: admin edits it, VIP players flip god mode --- */
+  socket.on('vipGet', (_d, cb) => { if (typeof cb !== 'function') return; cb(socket.data.admin ? [...VIPS.values()].map((v) => v.name) : []); });
+  socket.on('vipSet', (d, cb) => {
+    cb = typeof cb === 'function' ? cb : () => {}; if (!socket.data.admin) return cb({ ok: false, error: 'Not authorised' });
+    const next = new Map(); (Array.isArray(d && d.names) ? d.names : []).slice(0, 100).forEach((n) => { const nm = String(n || '').replace(/[^\w \-]/g, '').trim().slice(0, 14); if (!nm) return; const old = VIPS.get(nm.toLowerCase()); next.set(nm.toLowerCase(), { name: nm, gifted: old ? old.gifted : false }); });
+    VIPS = next; saveVips();
+    rooms.forEach((r) => r.players.forEach((p) => { const was = p.vip; p.vip = isVipName(p.name); if (p.vip === was) return; const s = io.sockets.sockets.get(p.id); if (!p.vip && !(s && s.data.admin)) p.god = false; vipStatus(s, p); }));
+    cb({ ok: true, count: VIPS.size });
+  });
+  socket.on('vipFlag', (d) => {
+    const r = rooms.get(socket.data.room), p = r && r.players.get(socket.id);
+    if (!p || !d || d.k !== 'god' || (!p.vip && !socket.data.admin)) return; p.god = !!d.on;
+  });
   socket.on('lbReset', (_d, cb) => { if (typeof cb !== 'function') return; if (!socket.data.admin) return cb(false); LB = {}; saveLB(); cb(true); });
 
   /* --- community games: list / publish / play / like / delete --- */
@@ -555,16 +586,23 @@ io.on('connection', (socket) => {
   socket.on('evt', (d) => {
     if (!d || typeof d.k !== 'string') return;
     const r = rooms.get(socket.data.room); if (!r || r.phase === 'lobby') return;
-    const adm = EV_ADMIN.has(d.k); if (!adm && !EV_OPEN.has(d.k)) return; if (adm && !socket.data.admin) return;
+    /* a VIP may start the key-rain "VIP Event", and stop/finish only the event they started */
+    const meP = r.players.get(socket.id);
+    const vipHost = !!(meP && meP.vip && !socket.data.admin && ((d.k === 'estart' && d.kind === 'keys') || ((d.k === 'estop' || d.k === 'eend') && r.evtBy === socket.id)));
+    const adm = EV_ADMIN.has(d.k) && !vipHost; if (!adm && !EV_OPEN.has(d.k) && !vipHost) return; if (adm && !socket.data.admin) return;
     const now = Date.now(); if (now - (socket.data.lastEvt || 0) < 100) return; socket.data.lastEvt = now;
     if (d.k === 'eend') { r.evtUntil = 0; r.players.forEach((p) => { p.vipUntil = 0; }); return; }       // event finished on the admin's client: free the slot, no relay
     const m = { k: d.k, from: socket.id }, clean = (x, n) => String(x == null ? '' : x).replace(/[\u0000-\u001f<>]/g, '').slice(0, n);
     switch (d.k) {
       case 'estart': {
-        if (!['survive', 'blitz', 'hunt', 'vip'].includes(d.kind)) return;
+        if (!['survive', 'blitz', 'hunt', 'vip', 'keys'].includes(d.kind)) return;
         if (r.evtUntil && Date.now() < r.evtUntil) { socket.emit('err', 'An event is already running — only one at a time. End it first.'); return; }
         m.kind = d.kind; m.reward = ci(d.reward, 0, 1000000); m.secs = ci(d.secs, 0, 300); m.seed = num(d.seed, 1) | 0;
-        const secs = m.secs || (d.kind === 'vip' ? 60 : 45); r.evtUntil = Date.now() + secs * 1000 + 4000;
+        if (vipHost) {
+          const since = Date.now() - (socket.data.lastVipEvt || 0); if (since < 120000) { socket.emit('err', 'VIP Event cooldown — wait ' + Math.ceil((120000 - since) / 1000) + 's'); return; }
+          m.reward = Math.min(m.reward, 500); m.secs = Math.min(m.secs || 60, 90); socket.data.lastVipEvt = Date.now();
+        }
+        const secs = m.secs || (d.kind === 'vip' || d.kind === 'keys' ? 60 : 45); r.evtUntil = Date.now() + secs * 1000 + 4000; r.evtBy = socket.id;
         if (d.kind === 'vip') {
           const want = new Set((Array.isArray(d.vips) ? d.vips : []).slice(0, 12).map((x) => String(x))); m.vips = [];
           r.players.forEach((p) => { if (want.has(p.id)) { m.vips.push(p.id); p.vipUntil = r.evtUntil; } });
@@ -576,7 +614,7 @@ io.on('connection', (socket) => {
       case 'gstart': { const p = d.prize || {}; if (!['coins', 'title', 'skin', 'cos'].includes(p.k)) return; m.prize = { k: p.k, v: p.k === 'coins' ? ci(p.v, 1, 1000000) : clean(p.v, 24), label: clean(p.label, 40) }; m.secs = ci(d.secs, 5, 300); break; }
       case 'gwin': m.id = d.id ? clean(d.id, 40) : null; m.name = clean(d.name, 20); break;
       case 'coins': m.to = (Array.isArray(d.to) ? d.to : []).slice(0, 12).map((x) => clean(x, 40)); m.n = ci(d.n, -1000000, 1000000); break;
-      case 'got': m.i = ci(d.i, 0, 63); break;
+      case 'got': m.i = ci(d.i, 0, 999); break;
       case 'gjoin': { const p = r.players.get(socket.id); m.name = p ? p.name : 'Guest'; break; }
     }
     io.to(r.code).emit('evt', m);
