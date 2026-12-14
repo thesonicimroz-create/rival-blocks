@@ -111,7 +111,7 @@ function cleanCos(c) {
 
 function newPlayer(socket, name, team, loadout, cos) {
   return {
-    id: socket.id, name: cleanName(name), team, loadout: cleanLoadout(loadout), cos: cleanCos(cos),
+    id: socket.id, name: cleanName(name), team, loadout: cleanLoadout(loadout), cos: cleanCos(cos), lb: socket.data.lb || null, vipUntil: 0,
     hp: 100, alive: true, god: false, kills: 0, deaths: 0, dmg: 0,
     x: 0, y: 0, z: 0, yaw: 0, pitch: 0, w: 0, f: 0,
     bucket: {}, // per-weapon token bucket {tokens,last}
@@ -183,6 +183,7 @@ function finishMatch(r) {
   const stats = [...r.players.values()].map((p) => ({
     id: p.id, name: p.name, team: p.team, k: p.kills, d: p.deaths, dmg: p.dmg,
   }));
+  { const wt = r.scores[0] > r.scores[1] ? 0 : 1; if (r.players.size >= 2) r.players.forEach((p) => { lbAdd(p, 'm'); if (p.team === wt) lbAdd(p, 'w'); }); }
   io.to(r.code).emit('matchEnd', { win: r.scores[0] > r.scores[1] ? 0 : 1, scores: r.scores.slice(), stats });
   r.phase = 'lobby';
   r.matchOver = false;
@@ -190,7 +191,7 @@ function finishMatch(r) {
 }
 
 function applyDamage(r, a, v, wid, head, lunge) {
-  if (v.god) return;                      // admin god mode
+  if (v.god || (v.vipUntil && Date.now() < v.vipUntil)) return;   // admin god mode / VIP event god mode
   const W = WEAPONS[wid];
   const amt = Math.round(W.dmg * (head ? W.head : 1) * (lunge ? 1.35 : 1));
   v.hp = Math.max(0, v.hp - amt);
@@ -198,6 +199,7 @@ function applyDamage(r, a, v, wid, head, lunge) {
   io.to(r.code).emit('dmg', { t: v.id, a: a.id, hp: v.hp, amt, h: head ? 1 : 0, w: wid });
   if (v.hp <= 0) {
     v.alive = false; v.deaths++; a.kills++;
+    if (a.id !== v.id) lbAdd(a, 'k'); lbAdd(v, 'd');
     io.to(r.code).emit('kill', { v: v.id, a: a.id, w: wid, h: head ? 1 : 0 });
     checkRoundEnd(r);
   }
@@ -240,6 +242,59 @@ function removePlayer(socket) {
 }
 
 /* ---------- public room list (server browser) ---------- */
+
+/* ---------------- community games (published Studio places) ----------------
+   Stored in memory and mirrored to games.json. NOTE: on hosts with an ephemeral disk (Render free tier)
+   the file is wiped on redeploy/restart; attach a persistent disk or move this to a database for permanence. */
+const GAMES_FILE = path.join(__dirname, 'games.json');
+let GAMES = [];
+try { GAMES = JSON.parse(fs.readFileSync(GAMES_FILE, 'utf8')); if (!Array.isArray(GAMES)) GAMES = []; } catch (e) { GAMES = []; }
+let gamesTimer = null;
+const saveGames = () => { clearTimeout(gamesTimer); gamesTimer = setTimeout(() => { try { fs.writeFileSync(GAMES_FILE, JSON.stringify(GAMES)); } catch (e) { /* read-only disk: keep going in memory */ } }, 800); };
+const G_TYPES = ['block', 'cyl', 'ramp', 'sphere', 'pad', 'spawn', 'hazard', 'goal', 'dummy'];
+const G_BEH = ['Normal', 'BouncePad', 'KillBrick', 'Checkpoint', 'SpeedBoost', 'StealObjective', 'Goal'];
+const G_MODES = ['duel', 'obby', 'survive', 'steal'];
+const gnum = (v, d, lo, hi) => { v = parseFloat(v); if (!isFinite(v)) v = d; return Math.min(hi, Math.max(lo, v)); };
+const gtxt = (s, n) => String(s || '').replace(/[^\w \-!'.,?]/g, '').trim().slice(0, n);
+const gHash = (tok) => crypto.createHash('sha256').update('rb:' + String(tok)).digest('hex').slice(0, 24);
+/* strict re-validation: never trust the client, and never store anything but plain numbers/strings from a whitelist */
+function cleanPlace(d) {
+  if (!d || typeof d !== 'object' || !Array.isArray(d.parts) || d.parts.length < 1 || d.parts.length > 600) return null;
+  const v3 = (a, dd, lo, hi) => [0, 1, 2].map((i) => gnum(a && a[i], dd[i], lo, hi));
+  const mids = new Set(), models = [];
+  (Array.isArray(d.models) ? d.models : []).slice(0, 200).forEach((m) => { if (m && /^m\d{1,6}$/.test(m.id)) { mids.add(m.id); models.push({ id: m.id, name: gtxt(m.name, 40) || 'Model', locked: false, hidden: !!m.hidden }); } });
+  const seen = new Set(), parts = [];
+  d.parts.forEach((p) => {
+    if (!p || !G_TYPES.includes(p.type) || !/^p\d{1,6}$/.test(p.id) || seen.has(p.id)) return; seen.add(p.id);
+    parts.push({ id: p.id, name: gtxt(p.name, 40) || p.type, type: p.type, pos: v3(p.pos, [0, 0, 0], -500, 500), size: v3(p.size, [1, 1, 1], 0.05, 200), rot: v3(p.rot, [0, 0, 0], -360, 360), color: /^#[0-9a-f]{6}$/i.test(p.color) ? p.color.toLowerCase() : '#8a93a6', glow: gnum(p.glow, 0, 0, 3), tr: gnum(p.tr, 0, 0, 0.95), anch: p.anch !== false, solid: p.solid !== false, beh: G_BEH.includes(p.beh) ? p.beh : 'Normal', team: p.team === 1 ? 1 : 0, parent: mids.has(p.parent) ? p.parent : null, locked: false, hidden: !!p.hidden });
+  });
+  if (!parts.length) return null;
+  const r = d.rules || {};
+  return { v: 1, parts, models: models.filter((m) => parts.some((p) => p.parent === m.id)), rules: { mode: G_MODES.includes(r.mode) ? r.mode : 'duel', win: Math.round(gnum(r.win, 5, 1, 9999)), time: Math.round(gnum(r.time, 0, 0, 9999)), grav: gnum(r.grav, 1, 0.2, 2.5), speed: gnum(r.speed, 1, 0.4, 2.5), admin: r.admin !== false, spawns: r.spawns !== false } };
+}
+const gameSummary = (g, ownerHash, isAdmin) => ({ id: g.id, name: g.name, desc: g.desc, author: g.author, mode: g.data.rules.mode, parts: g.data.parts.length, plays: g.plays, likes: g.voters.length, ts: g.ts, liked: !!ownerHash && g.voters.includes(ownerHash), mine: !!ownerHash && g.owner === ownerHash, canDel: isAdmin || (!!ownerHash && g.owner === ownerHash) });
+
+/* ---------------- leaderboard (server-tallied from real online matches) ----------------
+   Identity = a random per-browser token (sent once with 'identify'); only its hash is stored. Mirrored to leaderboard.json
+   (ephemeral on hosts with a temporary disk, like games.json). */
+const LB_FILE = path.join(__dirname, 'leaderboard.json');
+let LB = {};
+try { LB = JSON.parse(fs.readFileSync(LB_FILE, 'utf8')) || {}; } catch (e) { LB = {}; }
+let lbTimer = null;
+const saveLB = () => { clearTimeout(lbTimer); lbTimer = setTimeout(() => { try { fs.writeFileSync(LB_FILE, JSON.stringify(LB)); } catch (e) { /* read-only disk */ } }, 1500); };
+function lbAdd(p, field) {
+  if (!p || !p.lb) return; let rec = LB[p.lb];
+  if (!rec) { rec = LB[p.lb] = { n: p.name, k: 0, d: 0, w: 0, m: 0, ts: 0 }; const ks = Object.keys(LB); if (ks.length > 3000) { ks.sort((a, b) => (LB[a].k + LB[a].w * 5) - (LB[b].k + LB[b].w * 5)); for (let i = 0; i < 300; i++) delete LB[ks[i]]; } }
+  rec.n = p.name; rec[field]++; rec.ts = Date.now(); saveLB();
+}
+function lbBoards(h) {
+  const all = Object.keys(LB).map((k) => Object.assign({ id: k }, LB[k])), row = (x) => ({ n: x.n, k: x.k, d: x.d, w: x.w, m: x.m, me: x.id === h });
+  const top = (arr, f, n) => arr.sort(f).slice(0, n).map(row);
+  const kd = (x) => x.k / Math.max(1, x.d);
+  const out = { kills: top(all.filter((x) => x.k > 0), (a, b) => b.k - a.k || a.d - b.d, 50), wins: top(all.filter((x) => x.w > 0), (a, b) => b.w - a.w || b.k - a.k, 50), kd: top(all.filter((x) => x.k + x.d >= 10), (a, b) => kd(b) - kd(a) || b.k - a.k, 50), players: all.length, me: null };
+  const mine = LB[h]; if (mine) out.me = Object.assign({ rk: all.filter((x) => x.k > mine.k).length + 1, rw: all.filter((x) => x.w > mine.w).length + 1 }, { n: mine.n, k: mine.k, d: mine.d, w: mine.w, m: mine.m });
+  return out;
+}
 const cleanRoomName = (n) => String(n || '').replace(/[^\w \-!'.]/g, '').trim().slice(0, 24);
 function roomSummary(r) {
   const host = r.players.get(r.hostId);
@@ -409,6 +464,50 @@ io.on('connection', (socket) => {
   /* --- server browser --- */
   socket.on('browse', (_d, cb) => { socket.join('__browser'); if (typeof cb === 'function') cb(roomListPublic()); });
   socket.on('unbrowse', () => socket.leave('__browser'));
+  socket.on('identify', (d) => { if (d && d.token && String(d.token).length >= 8 && String(d.token).length <= 80) socket.data.lb = gHash(d.token); });
+  socket.on('lbGet', (d, cb) => { if (typeof cb !== 'function') return; cb(lbBoards(d && d.token ? gHash(d.token) : '')); });
+  socket.on('lbReset', (_d, cb) => { if (typeof cb !== 'function') return; if (!socket.data.admin) return cb(false); LB = {}; saveLB(); cb(true); });
+
+  /* --- community games: list / publish / play / like / delete --- */
+  socket.on('gamesList', (d, cb) => {
+    if (typeof cb !== 'function') return; const h = d && d.token ? gHash(d.token) : '';
+    cb(GAMES.map((g) => gameSummary(g, h, socket.data.admin)));
+  });
+  socket.on('gamePublish', (d, cb) => {
+    if (typeof cb !== 'function') return; if (!d || typeof d !== 'object') return cb({ ok: false, error: 'Bad request' });
+    const now = Date.now(); if (now - (socket.data.lastPub || 0) < 15000) return cb({ ok: false, error: 'Slow down — wait a few seconds between publishes' });
+    const name = gtxt(d.name, 32); if (name.length < 3) return cb({ ok: false, error: 'Give your game a name (3+ characters)' });
+    if (!d.token || String(d.token).length < 8 || String(d.token).length > 80) return cb({ ok: false, error: 'Missing owner token' });
+    let size = 0; try { size = JSON.stringify(d.data).length; } catch (e) { size = 1e9; } if (size > 400000) return cb({ ok: false, error: 'Game is too big' });
+    const data = cleanPlace(d.data); if (!data) return cb({ ok: false, error: 'That place is empty or invalid' });
+    const owner = gHash(d.token), author = cleanName(d.author), desc = gtxt(d.desc, 120);
+    socket.data.lastPub = now;
+    let g = GAMES.find((x) => x.owner === owner && x.name.toLowerCase() === name.toLowerCase());
+    if (g) { g.data = data; g.desc = desc; g.author = author; g.ts = now; }
+    else {
+      if (GAMES.filter((x) => x.owner === owner).length >= 12) return cb({ ok: false, error: 'You can have at most 12 published games — delete one first' });
+      g = { id: crypto.randomBytes(5).toString('hex'), name, desc, author, owner, data, plays: 0, voters: [], ts: now };
+      GAMES.push(g);
+      if (GAMES.length > 300) { GAMES.sort((a, b) => (b.plays + b.voters.length * 5) - (a.plays + a.voters.length * 5) || b.ts - a.ts); GAMES.length = 300; }
+    }
+    saveGames(); io.emit('gamesChanged'); cb({ ok: true, id: g.id, updated: !!g.plays });
+  });
+  socket.on('gameGet', (id, cb) => {
+    if (typeof cb !== 'function') return; const g = GAMES.find((x) => x.id === String(id));
+    if (!g) return cb({ ok: false, error: 'Game not found (it may have been removed)' });
+    socket.data.played = socket.data.played || new Set(); if (!socket.data.played.has(g.id)) { socket.data.played.add(g.id); g.plays++; saveGames(); }
+    cb({ ok: true, name: g.name, author: g.author, desc: g.desc, data: g.data });
+  });
+  socket.on('gameLike', (d, cb) => {
+    if (typeof cb !== 'function' || !d || !d.token) return; const g = GAMES.find((x) => x.id === String(d.id)); if (!g) return cb({ ok: false });
+    const h = gHash(d.token), i = g.voters.indexOf(h); if (i >= 0) g.voters.splice(i, 1); else if (g.voters.length < 5000) g.voters.push(h);
+    saveGames(); cb({ ok: true, likes: g.voters.length, liked: g.voters.includes(h) });
+  });
+  socket.on('gameDelete', (d, cb) => {
+    if (typeof cb !== 'function' || !d) return; const i = GAMES.findIndex((x) => x.id === String(d.id)); if (i < 0) return cb({ ok: false, error: 'Not found' });
+    if (!(socket.data.admin || (d.token && GAMES[i].owner === gHash(d.token)))) return cb({ ok: false, error: 'Not your game' });
+    GAMES.splice(i, 1); saveGames(); io.emit('gamesChanged'); cb({ ok: true });
+  });
 
   /* --- chat (room scope, or "/g" global scope), 500 ms rate limit --- */
   socket.on('chat', (d) => {
@@ -451,16 +550,29 @@ io.on('connection', (socket) => {
     io.to(r.code).emit('adminfx', { cmd: d.cmd, targets, arg: String(d.arg || '').slice(0, 12), seed: num(d.seed, 1) | 0 });
   });
   /* events / giveaways / coin gifts: admin-only kinds are re-checked here; 'got' and 'gjoin' are open to the room. Everything is sanitised and echoed to the whole room (sender included). */
-  const EV_ADMIN = new Set(['estart', 'estop', 'gstart', 'gcancel', 'gwin', 'coins']), EV_OPEN = new Set(['got', 'gjoin']);
+  const EV_ADMIN = new Set(['estart', 'estop', 'eend', 'gstart', 'gcancel', 'gwin', 'coins']), EV_OPEN = new Set(['got', 'gjoin']);
   const ci = (v, lo, hi) => Math.max(lo, Math.min(hi, parseInt(v, 10) || 0));
   socket.on('evt', (d) => {
     if (!d || typeof d.k !== 'string') return;
     const r = rooms.get(socket.data.room); if (!r || r.phase === 'lobby') return;
     const adm = EV_ADMIN.has(d.k); if (!adm && !EV_OPEN.has(d.k)) return; if (adm && !socket.data.admin) return;
     const now = Date.now(); if (now - (socket.data.lastEvt || 0) < 100) return; socket.data.lastEvt = now;
+    if (d.k === 'eend') { r.evtUntil = 0; r.players.forEach((p) => { p.vipUntil = 0; }); return; }       // event finished on the admin's client: free the slot, no relay
     const m = { k: d.k, from: socket.id }, clean = (x, n) => String(x == null ? '' : x).replace(/[\u0000-\u001f<>]/g, '').slice(0, n);
     switch (d.k) {
-      case 'estart': if (!['survive', 'blitz', 'hunt'].includes(d.kind)) return; m.kind = d.kind; m.reward = ci(d.reward, 0, 1000000); m.secs = ci(d.secs, 0, 300); m.seed = num(d.seed, 1) | 0; break;
+      case 'estart': {
+        if (!['survive', 'blitz', 'hunt', 'vip'].includes(d.kind)) return;
+        if (r.evtUntil && Date.now() < r.evtUntil) { socket.emit('err', 'An event is already running — only one at a time. End it first.'); return; }
+        m.kind = d.kind; m.reward = ci(d.reward, 0, 1000000); m.secs = ci(d.secs, 0, 300); m.seed = num(d.seed, 1) | 0;
+        const secs = m.secs || (d.kind === 'vip' ? 60 : 45); r.evtUntil = Date.now() + secs * 1000 + 4000;
+        if (d.kind === 'vip') {
+          const want = new Set((Array.isArray(d.vips) ? d.vips : []).slice(0, 12).map((x) => String(x))); m.vips = [];
+          r.players.forEach((p) => { if (want.has(p.id)) { m.vips.push(p.id); p.vipUntil = r.evtUntil; } });
+          if (!m.vips.length) { r.evtUntil = 0; socket.emit('err', 'Select at least one player for the VIP event'); return; }
+        }
+        break;
+      }
+      case 'estop': r.evtUntil = 0; r.players.forEach((p) => { p.vipUntil = 0; }); break;
       case 'gstart': { const p = d.prize || {}; if (!['coins', 'title', 'skin', 'cos'].includes(p.k)) return; m.prize = { k: p.k, v: p.k === 'coins' ? ci(p.v, 1, 1000000) : clean(p.v, 24), label: clean(p.label, 40) }; m.secs = ci(d.secs, 5, 300); break; }
       case 'gwin': m.id = d.id ? clean(d.id, 40) : null; m.name = clean(d.name, 20); break;
       case 'coins': m.to = (Array.isArray(d.to) ? d.to : []).slice(0, 12).map((x) => clean(x, 40)); m.n = ci(d.n, -1000000, 1000000); break;
