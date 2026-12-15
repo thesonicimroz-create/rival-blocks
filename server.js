@@ -101,7 +101,25 @@ function makeCode() {
   }
   return null;
 }
-const cap = (r) => (r.mode === '2v2' ? 4 : 2);
+const cap = (r) => (r.mode === 'arcade' ? r.max : r.mode === '2v2' ? 4 : 2);
+/* ---------------- arcade rooms (real players, no bots): Bomb Tag · Floor Is Lava · Spleef · Battle Royale ----------------
+   Bomb/Lava/Spleef: the HOST's client runs the rules and reports kills (arcKill/arcWin) + visual state (arc relay).
+   Battle Royale: fully server-side (storm + damage), players fight with their normal loadouts. */
+const ARCS = ['bomb', 'lava', 'spleef', 'br'];
+const ARC_LIVE_MS = { bomb: 90000, lava: 90000, spleef: 120000, br: 480000 };
+const ARC_MAXP = { bomb: 16, lava: 16, spleef: 16, br: 24 };
+const ARC_AX = 600, BR_C = { x: 1500, z: 0 }, BR_HALF = 300;
+const mulb = (a) => () => { a |= 0; a = (a + 0x6d2b79f5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+/* storm schedule, identical to the client's: [hold s, shrink s, end radius, damage per second] */
+function brStages(seed) {
+  const rng = mulb(seed || 1), plan = [[45, 40, 170, 1], [35, 30, 95, 2], [25, 25, 45, 4], [20, 20, 18, 7], [15, 15, 0, 10]], out = []; let c = { x: 0, z: 0 }, rad = 285, t = 0;
+  plan.forEach((p) => { const nr = p[2], ang = rng() * Math.PI * 2, d = Math.max(0, rad - nr) * 0.8 * Math.sqrt(rng()), nc = { x: c.x + Math.cos(ang) * d, z: c.z + Math.sin(ang) * d }; out.push({ t0: t, t1: t + p[0], t2: t + p[0] + p[1], c0: c, r0: rad, c1: nc, r1: nr, dps: p[3] }); t += p[0] + p[1]; c = nc; rad = nr; });
+  return out;
+}
+function brStorm(st, t) {
+  for (let i = 0; i < st.length; i++) { const s = st[i]; if (t < s.t1) return { x: s.c0.x, z: s.c0.z, r: s.r0, dps: s.dps, i }; if (t < s.t2) { const k = (t - s.t1) / (s.t2 - s.t1); return { x: s.c0.x + (s.c1.x - s.c0.x) * k, z: s.c0.z + (s.c1.z - s.c0.z) * k, r: s.r0 + (s.r1 - s.r0) * k, dps: s.dps, i }; } }
+  const l = st[st.length - 1]; return { x: l.c1.x, z: l.c1.z, r: 0, dps: 12, i: st.length };
+}
 
 function cleanLoadout(l) {
   const p = Array.isArray(l) ? l : [];
@@ -182,16 +200,65 @@ function newPlayer(socket, name, team, loadout, cos) {
 
 function publicRoom(r) {
   return {
-    code: r.code, name: r.name, hostId: r.hostId, mode: r.mode, map: r.map, phase: r.phase,
+    code: r.code, name: r.name, hostId: r.hostId, mode: r.mode, map: r.map, phase: r.phase, arc: r.arc || null, max: cap(r),
     players: [...r.players.values()].map((p) => ({ id: p.id, name: p.name, team: p.team, cos: p.cos })),
   };
 }
 const emitRoom = (r) => io.to(r.code).emit('room', publicRoom(r));
 
 function pickTeam(r) {
+  if (r.mode === 'arcade') return r.tc++;
   let a = 0, b = 0;
   r.players.forEach((p) => (p.team === 0 ? a++ : b++));
   return a <= b ? 0 : 1;
+}
+
+
+function arcSpawns(r) {
+  const out = {}, list = [...r.players.values()], n = list.length;
+  if (r.arc === 'br') { const rng = mulb((r.seed || 1) + 77); list.forEach((p) => { const a = rng() * Math.PI * 2, d = 215 + rng() * 40; p.x = BR_C.x + Math.cos(a) * d; p.z = BR_C.z + Math.sin(a) * d; p.y = 110; out[p.id] = { x: p.x, y: 110, z: p.z, yaw: Math.atan2(-(BR_C.x - p.x), -(BR_C.z - p.z)) }; }); return out; }
+  list.forEach((p, i) => {
+    const a = (i / n) * Math.PI * 2 + 0.4; let x, z, yaw;
+    if (r.arc === 'bomb') { x = ARC_AX + Math.cos(a) * 9; z = Math.sin(a) * 9; yaw = Math.atan2(-(ARC_AX - x), -(0 - z)); }
+    else if (r.arc === 'lava') { x = ARC_AX + Math.cos(a) * 4.5; z = Math.sin(a) * 4.5; yaw = Math.atan2(-(ARC_AX + 11 - x), -(0 - z)); }
+    else { x = ARC_AX + Math.cos(a) * 5; z = Math.sin(a) * 5; yaw = Math.atan2(-(ARC_AX - x), -(0 - z)); }
+    p.x = x; p.y = 0; p.z = z; out[p.id] = { x, y: 0, z, yaw };
+  });
+  return out;
+}
+function arcStartRound(r) {
+  r.round = 1; r.phase = 'countdown'; r.matchOver = false; r.arcWinner = null; r.stormT = 0;
+  const cd = r.arc === 'br' ? 12000 : 8000; r.deadline = Date.now() + cd;
+  r.players.forEach((p) => { p.hp = 100; p.alive = true; p.god = false; });
+  io.to(r.code).emit('roundStart', { round: 1, scores: [0, 0], spawns: arcSpawns(r), cd: cd / 1000, arc: r.arc, seed: r.seed });
+}
+function arcFinish(r, winId, reason) {
+  if (r.phase === 'roundEnd' || r.phase === 'lobby') return;
+  r.phase = 'roundEnd'; r.deadline = Date.now() + ROUND_END_MS + 800; r.matchOver = true; r.arcWinner = winId || null;
+  io.to(r.code).emit('roundEnd', { win: -1, scores: [0, 0], reason, winner: winId || null });
+}
+function arcCheck(r) {
+  if (r.mode !== 'arcade' || r.phase !== 'live') return;
+  const al = [...r.players.values()].filter((p) => p.alive);
+  if (al.length <= 1) arcFinish(r, al.length ? al[0].id : null, 'elim');
+}
+function finishArcade(r) {
+  const stats = [...r.players.values()].map((p) => ({ id: p.id, name: p.name, team: p.team, k: p.kills, d: p.deaths, dmg: p.dmg }));
+  if (r.players.size >= 2) r.players.forEach((p) => { lbAdd(p, 'm'); if (p.id === r.arcWinner) lbAdd(p, 'w'); });
+  io.to(r.code).emit('matchEnd', { win: -1, scores: [0, 0], stats, arcWinner: r.arcWinner });
+  r.phase = 'lobby'; r.matchOver = false; r.players.forEach((p) => { p.alive = true; p.hp = 100; p.god = false; }); emitRoom(r);
+}
+function brTick(r, now) {
+  if (r.arc !== 'br' || r.phase !== 'live') return;
+  const t = (now - r.liveAt) / 1000, s = brStorm(r.stages, t);
+  if (now - (r.stormLast || 0) < 1000) return; r.stormLast = now;
+  r.players.forEach((p) => {
+    if (!p.alive || p.y > 60) return;           // still gliding down from the drop
+    if (Math.hypot(p.x - BR_C.x - s.x, p.z - BR_C.z - s.z) <= s.r) return;
+    if (p.god) return; const amt = Math.round(s.dps); p.hp = Math.max(0, p.hp - amt);
+    io.to(r.code).emit('dmg', { t: p.id, a: p.id, hp: p.hp, amt, h: 0, w: 'storm' });
+    if (p.hp <= 0) { p.alive = false; p.deaths++; lbAdd(p, 'd'); io.to(r.code).emit('kill', { v: p.id, a: null, w: 'STORM', h: 0 }); arcCheck(r); }
+  });
 }
 
 /* ---------- round state machine ---------- */
@@ -227,6 +294,7 @@ function endRound(r, win, reason) {
 }
 
 function checkRoundEnd(r) {
+  if (r.mode === 'arcade') return arcCheck(r);
   if (r.phase !== 'live') return;
   const alive = [0, 0];
   r.players.forEach((p) => { if (p.alive) alive[p.team]++; });
@@ -236,6 +304,7 @@ function checkRoundEnd(r) {
 }
 
 function timeoutRound(r) {
+  if (r.mode === 'arcade') { const al = [...r.players.values()].filter((p) => p.alive).sort((a, b) => b.hp - a.hp); return arcFinish(r, r.arc === 'br' && al.length ? al[0].id : null, 'time'); }
   const hp = [0, 0];
   r.players.forEach((p) => { if (p.alive) hp[p.team] += p.hp; });
   endRound(r, hp[0] === hp[1] ? -1 : hp[0] > hp[1] ? 0 : 1, 'time');
@@ -286,10 +355,20 @@ function removePlayer(socket) {
   socket.data.room = null;
   const r = rooms.get(code);
   if (!r) return;
+  const leaving = r.players.get(socket.id), wasHost = r.hostId === socket.id;
   r.players.delete(socket.id);
   if (r.players.size === 0) { rooms.delete(code); return; }
   if (r.hostId === socket.id) r.hostId = r.players.keys().next().value;
   io.to(code).emit('playerLeft', { id: socket.id });
+  if (r.mode === 'arcade' && r.phase !== 'lobby') {
+    if (leaving && leaving.alive) { leaving.alive = false; io.to(code).emit('kill', { v: socket.id, a: null, w: 'LEFT', h: 0 }); }
+    if (r.phase === 'live' || r.phase === 'countdown') {
+      if (r.players.size < 2) arcFinish(r.phase === 'live' ? r : Object.assign(r, { phase: 'live' }), r.players.keys().next().value, 'forfeit');
+      else if (wasHost && r.arc !== 'br') arcFinish(Object.assign(r, { phase: 'live' }), null, 'host left');
+      else arcCheck(r);
+    }
+    emitRoom(r); return;
+  }
   if (r.phase !== 'lobby') {
     const teams = [0, 0];
     r.players.forEach((p) => teams[p.team]++);
@@ -360,7 +439,7 @@ function lbBoards(h) {
 const cleanRoomName = (n) => String(n || '').replace(/[^\w \-!'.]/g, '').trim().slice(0, 24);
 function roomSummary(r) {
   const host = r.players.get(r.hostId);
-  return { code: r.code, name: r.name, players: r.players.size, max: cap(r), map: r.map, mode: r.mode, phase: r.phase, host: host ? host.name : '?', pub: r.pub };
+  return { code: r.code, name: r.name, players: r.players.size, max: cap(r), map: r.map, mode: r.mode, arc: r.arc || null, phase: r.phase, host: host ? host.name : '?', pub: r.pub };
 }
 const roomListPublic = () => [...rooms.values()].filter((r) => r.pub).map(roomSummary);
 const roomListAll = () => [...rooms.values()].map(roomSummary);
@@ -414,10 +493,11 @@ io.on('connection', (socket) => {
     const r = {
       code, hostId: socket.id,
       name: cleanRoomName(data.room) || (cleanName(data.name) + "'s room"), pub: data.pub !== false,
-      mode: data.mode === '2v2' ? '2v2' : '1v1',
+      mode: data.mode === '2v2' ? '2v2' : data.mode === 'arcade' ? 'arcade' : '1v1',
       map: MAPS.includes(data.map) ? data.map : 'neon',
       players: new Map(), phase: 'lobby', round: 0, scores: [0, 0], deadline: 0, matchOver: false,
     };
+    if (r.mode === 'arcade') { r.arc = ARCS.includes(data.arc) ? data.arc : 'bomb'; r.max = Math.max(2, Math.min(ARC_MAXP[r.arc], (data.max | 0) || 8)); r.tc = 1; }
     r.players.set(socket.id, newPlayer(socket, data.name, 0, data.loadout, data.cos));
     rooms.set(code, r);
     socket.join(code);
@@ -449,9 +529,10 @@ io.on('connection', (socket) => {
     if (!r || r.hostId !== socket.id || r.phase !== 'lobby' || !data) return;
     if (MAPS.includes(data.map)) r.map = data.map;
     const oldMode = r.mode;
-    if ((data.mode === '1v1' || data.mode === '2v2') && (data.mode === '2v2' || r.players.size <= 2)) {
+    if (r.mode !== 'arcade' && (data.mode === '1v1' || data.mode === '2v2') && (data.mode === '2v2' || r.players.size <= 2)) {
       r.mode = data.mode;
     }
+    if (r.mode === 'arcade') { if (ARCS.includes(data.arc)) r.arc = data.arc; const mx = Math.max(2, r.players.size, Math.min(ARC_MAXP[r.arc], (data.max | 0) || r.max)); r.max = Math.min(mx, ARC_MAXP[r.arc]); }
     if (r.mode === '1v1' && oldMode !== '1v1') { let n = 0; r.players.forEach((p) => { p.team = n++ % 2; }); }
     emitRoom(r);
   });
@@ -480,6 +561,13 @@ io.on('connection', (socket) => {
   socket.on('start', () => {
     const r = rooms.get(socket.data.room);
     if (!r || r.hostId !== socket.id || r.phase !== 'lobby') return;
+    if (r.mode === 'arcade') {
+      if (r.players.size < 2) { socket.emit('err', 'Need at least 2 players to start — wait for people to join.'); return; }
+      r.scores = [0, 0]; r.round = 0; r.matchOver = false; r.seed = (Math.random() * 1e9) | 0; r.stages = brStages(r.seed);
+      r.players.forEach((p) => { p.kills = 0; p.deaths = 0; p.dmg = 0; p.bucket = {}; });
+      io.to(r.code).emit('start', { map: r.map, mode: 'arcade', arc: r.arc, seed: r.seed, players: [...r.players.values()].map((p) => ({ id: p.id, name: p.name, team: p.team, cos: p.cos })) });
+      arcStartRound(r); return;
+    }
     const t = [0, 0];
     r.players.forEach((p) => t[p.team]++);
     if (t[0] < 1 || t[1] < 1) {
@@ -499,7 +587,8 @@ io.on('connection', (socket) => {
     const r = rooms.get(socket.data.room);
     const p = r && r.players.get(socket.id);
     if (!p || !s) return;
-    p.x = clampN(num(s.x), -40, 40); p.y = clampN(num(s.y), -5, 30); p.z = clampN(num(s.z), -40, 40);
+    const big = r.mode === 'arcade';
+    p.x = clampN(num(s.x), big ? -3000 : -40, big ? 3000 : 40); p.y = clampN(num(s.y), big ? -80 : -5, big ? 260 : 30); p.z = clampN(num(s.z), big ? -3000 : -40, big ? 3000 : 40);
     p.yaw = num(s.r); p.pitch = clampN(num(s.p), -1.6, 1.6);
     p.w = num(s.w) | 0; p.f = num(s.f) | 0;
   });
@@ -582,6 +671,23 @@ io.on('connection', (socket) => {
   socket.on('feedbackDel', (d, cb) => {
     cb = typeof cb === 'function' ? cb : () => {}; if (!socket.data.admin) return cb({ ok: false, error: 'Not authorised' }); d = d || {};
     if (d.all) FB = []; else FB = FB.filter((f) => f.id !== d.id); saveFB(); cb({ ok: true, unread: FB.filter((f) => !f.read).length });
+  });
+  /* ---- arcade (host runs Bomb/Lava/Spleef rules; the server validates and relays) ---- */
+  const arcHost = () => { const r = rooms.get(socket.data.room); return r && r.mode === 'arcade' && r.arc !== 'br' && r.hostId === socket.id ? r : null; };
+  socket.on('arcKill', (d) => {
+    const r = arcHost(); if (!r || r.phase !== 'live' || !d) return; const v = r.players.get(String(d.v));
+    if (!v || !v.alive) return; v.alive = false; v.deaths++;
+    io.to(r.code).emit('kill', { v: v.id, a: null, w: String(d.w || '').toUpperCase().replace(/[^A-Z ]/g, '').slice(0, 12), h: 0 }); arcCheck(r);
+  });
+  socket.on('arcWin', (d) => {
+    const r = arcHost(); if (!r || r.phase !== 'live' || r.arc !== 'lava' || !d) return; const v = r.players.get(String(d.id));
+    if (v && v.alive) arcFinish(r, v.id, 'goal');
+  });
+  socket.on('arc', (d) => {
+    const r = arcHost(); if (!r || !d) return;
+    if (d.k === 'bomb') { if (r.arc === 'bomb' && r.players.has(String(d.id))) socket.to(r.code).emit('arc', { k: 'bomb', id: String(d.id), t: clampN(num(d.t), 0, 30) }); }
+    else if (d.k === 'tile') { if (r.arc === 'spleef') socket.to(r.code).emit('arc', { k: 'tile', i: clampN(num(d.i) | 0, 0, 400) }); }
+    else if (d.k === 'lava') { if (r.arc === 'lava') socket.to(r.code).emit('arc', { k: 'lava', y: clampN(num(d.y), -10, 120) }); }
   });
   socket.on('vipFlag', (d) => {
     const r = rooms.get(socket.data.room), p = r && r.players.get(socket.id);
@@ -773,13 +879,14 @@ setInterval(() => {
     if (r.phase === 'lobby') return;
     if (r.phase === 'countdown' && now >= r.deadline) {
       r.phase = 'live';
-      r.deadline = now + LIVE_MS;
-      io.to(r.code).emit('phase', { phase: 'live', dur: LIVE_MS / 1000 });
+      const lm = r.mode === 'arcade' ? ARC_LIVE_MS[r.arc] : LIVE_MS; r.deadline = now + lm; r.liveAt = now; r.stormLast = now;
+      io.to(r.code).emit('phase', { phase: 'live', dur: lm / 1000 });
     } else if (r.phase === 'live' && now >= r.deadline) {
       timeoutRound(r);
     } else if (r.phase === 'roundEnd' && now >= r.deadline) {
-      if (r.matchOver) finishMatch(r); else startRound(r);
+      if (r.matchOver) (r.mode === 'arcade' ? finishArcade(r) : finishMatch(r)); else startRound(r);
     }
+    brTick(r, now);
     if (r.phase === 'lobby') return;
     const list = [];
     r.players.forEach((p) => list.push({
