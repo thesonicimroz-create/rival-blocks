@@ -63,9 +63,20 @@ const WEAPONS = {
   revolver: { dmg: 46, head: 1.8, interval: 0.42,  range: 70 },
   uzi:      { dmg: 10, head: 1.5, interval: 0.052, range: 45 },
   katana:   { dmg: 48, head: 1.0, interval: 0.55,  range: 8 },   // range includes the dash-lunge
+  /* weapon-crate weapons */
+  carbine:  { dmg: 15, head: 1.6, interval: 0.085, range: 80 },
+  dmr:      { dmg: 36, head: 1.9, interval: 0.3,   range: 130 },
+  lmg:      { dmg: 14, head: 1.5, interval: 0.075, range: 85 },
+  railgun:  { dmg: 95, head: 1.5, interval: 1.5,   range: 220 },
+  voidburst:{ dmg: 30, head: 1.7, interval: 0.05,  range: 110 },
+  tacpistol:{ dmg: 22, head: 1.6, interval: 0.16,  range: 55 },
+  mpistol:  { dmg: 9,  head: 1.5, interval: 0.045, range: 38 },
+  handcannon:{ dmg: 62, head: 1.9, interval: 0.55, range: 75 },
+  goldeagle:{ dmg: 54, head: 1.8, interval: 0.3,   range: 80 },
+  plasma:   { dmg: 20, head: 1.5, interval: 0.11,  range: 70 },
 };
-const PRIMARY = ['ar', 'burst', 'sniper'];
-const SECONDARY = ['revolver', 'uzi'];
+const PRIMARY = ['ar', 'burst', 'sniper', 'carbine', 'dmr', 'lmg', 'railgun', 'voidburst'];
+const SECONDARY = ['revolver', 'uzi', 'tacpistol', 'mpistol', 'handcannon', 'goldeagle', 'plasma'];
 const MAPS = ['neon', 'sunset', 'yard'];
 const WIN_SCORE = 5;
 const COUNTDOWN_MS = 3200;
@@ -125,9 +136,44 @@ function vipStatus(socket, p) {
   socket.emit('vipStatus', { vip: !!p.vip, gift });
 }
 
+/* ---------------- username ownership ----------------
+   A registered account "claims" its name (claimName) and the server remembers WHICH browser owns it (token hash only).
+   Nobody else can join/create a room under a claimed name, nobody can use a name another player is using right now,
+   and VIP perks are only given to the browser that owns the VIP name. */
+const NAMES_FILE = path.join(__dirname, 'names.json');
+let NAMES = {};
+try { NAMES = JSON.parse(fs.readFileSync(NAMES_FILE, 'utf8')) || {}; } catch (e) { NAMES = {}; }
+let namesTimer = null;
+const saveNames = () => { clearTimeout(namesTimer); namesTimer = setTimeout(() => { try { fs.writeFileSync(NAMES_FILE, JSON.stringify(NAMES)); } catch (e) { /* read-only disk: memory only */ } }, 600); };
+const NAME_RESERVED = new Set(['sonic_132917', 'admin', 'administrator', 'server']), NAME_DEFAULT = new Set(['guest', 'player']);
+function nameInUse(socket, nm) {
+  const l = nm.toLowerCase();
+  for (const r of rooms.values()) for (const p of r.players.values()) { if (p.id === socket.id || p.name.toLowerCase() !== l) continue; if (socket.data.lb && p.lb === socket.data.lb) continue; return true; }
+  return false;
+}
+function nameGate(socket, raw) {
+  let nm = cleanName(raw); const l = nm.toLowerCase();
+  if (socket.data.admin) return { ok: true, name: nm };
+  if (NAME_RESERVED.has(l)) return { ok: false, error: 'That username is reserved — pick a different name.' };
+  const own = NAMES[l];
+  if (own && own !== socket.data.lb) return { ok: false, error: 'Username "' + nm + '" is taken — it belongs to another player. Pick a different name.' };
+  if (NAME_DEFAULT.has(l)) { let n = 1, cand = nm; while (nameInUse(socket, cand)) { n++; cand = (nm + n).slice(0, 14); } return { ok: true, name: cand }; }
+  if (!own && nameInUse(socket, nm)) return { ok: false, error: 'Username "' + nm + '" is already being used by someone in a match. Pick a different name.' };
+  return { ok: true, name: nm };
+}
+const isVipFor = (name, lb) => { const l = String(name || '').toLowerCase(); return !!(lb && VIPS.has(l) && NAMES[l] === lb); };
+
+/* ---------------- feedback inbox (players send, only the admin reads) ---------------- */
+const FB_FILE = path.join(__dirname, 'feedback.json');
+let FB = [];
+try { FB = JSON.parse(fs.readFileSync(FB_FILE, 'utf8')) || []; if (!Array.isArray(FB)) FB = []; } catch (e) { FB = []; }
+let fbTimer = null;
+const saveFB = () => { clearTimeout(fbTimer); fbTimer = setTimeout(() => { try { fs.writeFileSync(FB_FILE, JSON.stringify(FB)); } catch (e) { /* read-only disk: memory only */ } }, 800); };
+const FB_CATS = ['bug', 'idea', 'weapon', 'other'];
+
 function newPlayer(socket, name, team, loadout, cos) {
   return {
-    id: socket.id, name: cleanName(name), vip: isVipName(cleanName(name)), team, loadout: cleanLoadout(loadout), cos: cleanCos(cos), lb: socket.data.lb || null, vipUntil: 0,
+    id: socket.id, name: cleanName(name), vip: isVipFor(cleanName(name), socket.data.lb), team, loadout: cleanLoadout(loadout), cos: cleanCos(cos), lb: socket.data.lb || null, vipUntil: 0,
     hp: 100, alive: true, god: false, kills: 0, deaths: 0, dmg: 0,
     x: 0, y: 0, z: 0, yaw: 0, pitch: 0, w: 0, f: 0,
     bucket: {}, // per-weapon token bucket {tokens,last}
@@ -361,6 +407,7 @@ io.on('connection', (socket) => {
   socket.on('create', (data, cb) => {
     if (typeof cb !== 'function') return;
     data = data || {};
+    const gate = nameGate(socket, data.name); if (!gate.ok) return cb({ ok: false, error: gate.error }); data.name = gate.name;
     removePlayer(socket);
     const code = makeCode();
     if (!code) return cb({ ok: false, error: 'Server busy, try again' });
@@ -387,6 +434,7 @@ io.on('connection', (socket) => {
     if (!r) return cb({ ok: false, error: 'Room not found' });
     if (r.phase !== 'lobby') return cb({ ok: false, error: 'Match already in progress' });
     if (r.players.size >= cap(r)) return cb({ ok: false, error: 'Room is full' });
+    const gate = nameGate(socket, data.name); if (!gate.ok) return cb({ ok: false, error: gate.error }); data.name = gate.name;
     removePlayer(socket);
     r.players.set(socket.id, newPlayer(socket, data.name, pickTeam(r), data.loadout, data.cos));
     socket.join(code);
@@ -490,8 +538,50 @@ io.on('connection', (socket) => {
     cb = typeof cb === 'function' ? cb : () => {}; if (!socket.data.admin) return cb({ ok: false, error: 'Not authorised' });
     const next = new Map(); (Array.isArray(d && d.names) ? d.names : []).slice(0, 100).forEach((n) => { const nm = String(n || '').replace(/[^\w \-]/g, '').trim().slice(0, 14); if (!nm) return; const old = VIPS.get(nm.toLowerCase()); next.set(nm.toLowerCase(), { name: nm, gifted: old ? old.gifted : false }); });
     VIPS = next; saveVips();
-    rooms.forEach((r) => r.players.forEach((p) => { const was = p.vip; p.vip = isVipName(p.name); if (p.vip === was) return; const s = io.sockets.sockets.get(p.id); if (!p.vip && !(s && s.data.admin)) p.god = false; vipStatus(s, p); }));
+    rooms.forEach((r) => r.players.forEach((p) => { const was = p.vip; p.vip = isVipFor(p.name, p.lb); if (p.vip === was) return; const s = io.sockets.sockets.get(p.id); if (!p.vip && !(s && s.data.admin)) p.god = false; vipStatus(s, p); }));
     cb({ ok: true, count: VIPS.size });
+  });
+  socket.on('claimName', (d, cb) => {
+    cb = typeof cb === 'function' ? cb : () => {}; d = d || {}; const nm = cleanName(d.name), l = nm.toLowerCase(), h = socket.data.lb;
+    if (!h) return cb({ ok: false, error: 'Not identified — reload the page' });
+    if ((NAME_RESERVED.has(l) || NAME_DEFAULT.has(l)) && !socket.data.admin) return cb({ ok: false, error: 'That username is reserved' });
+    const own = NAMES[l];
+    if (own && own !== h) return cb({ ok: false, error: 'That username is taken — it belongs to another player' });
+    if (!own && nameInUse(socket, nm)) return cb({ ok: false, error: 'That username is being used by someone right now' });
+    if (d.check) return cb({ ok: true });
+    if (!own) { if (Object.keys(NAMES).filter((k) => NAMES[k] === h).length >= 5) return cb({ ok: false, error: 'This device already owns 5 usernames' }); NAMES[l] = h; saveNames(); }
+    rooms.forEach((r) => { const p = r.players.get(socket.id); if (!p) return; const was = p.vip; p.vip = isVipFor(p.name, p.lb); if (p.vip !== was) vipStatus(socket, p); });
+    cb({ ok: true });
+  });
+  socket.on('nameRelease', (d, cb) => {
+    cb = typeof cb === 'function' ? cb : () => {}; if (!socket.data.admin) return cb({ ok: false, error: 'Not authorised' });
+    const l = cleanName(d && d.name).toLowerCase(); if (!NAMES[l]) return cb({ ok: false, error: 'Nobody owns that username' });
+    delete NAMES[l]; saveNames();
+    rooms.forEach((r) => r.players.forEach((p) => { if (p.name.toLowerCase() !== l) return; const was = p.vip; p.vip = false; p.god = false; if (was) vipStatus(io.sockets.sockets.get(p.id), p); }));
+    cb({ ok: true });
+  });
+  socket.on('vipClaims', (_d, cb) => { if (typeof cb !== 'function') return; const o = {}; if (socket.data.admin) VIPS.forEach((v, l) => { o[l] = !!NAMES[l]; }); cb(o); });
+  /* ---- feedback: anyone sends (rate-limited), only the admin can read / delete ---- */
+  socket.on('feedbackSend', (d, cb) => {
+    cb = typeof cb === 'function' ? cb : () => {}; d = d || {};
+    const msg = String(d.msg || '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '').trim().slice(0, 600);
+    if (msg.length < 5) return cb({ ok: false, error: 'Write at least a few words.' });
+    const now = Date.now(); if (socket.data.lastFb && now - socket.data.lastFb < 30000) return cb({ ok: false, error: 'Slow down — wait ' + Math.ceil((30000 - (now - socket.data.lastFb)) / 1000) + 's before sending more feedback.' });
+    socket.data.lastFb = now;
+    const cat = FB_CATS.includes(d.cat) ? d.cat : 'other', who = cleanName(d.name || 'Guest');
+    FB.unshift({ id: now.toString(36) + Math.random().toString(36).slice(2, 6), t: now, cat, name: who, msg, read: false, reg: !!(socket.data.lb && Object.keys(NAMES).some((k) => NAMES[k] === socket.data.lb && k === who.toLowerCase())) });
+    if (FB.length > 500) FB.length = 500; saveFB();
+    io.sockets.sockets.forEach((s) => { if (s.data.admin) s.emit('feedbackNew', { unread: FB.filter((f) => !f.read).length }); });
+    cb({ ok: true });
+  });
+  socket.on('feedbackGet', (_d, cb) => { if (typeof cb !== 'function') return; if (!socket.data.admin) return cb({ ok: false, error: 'Not authorised' }); cb({ ok: true, list: FB, unread: FB.filter((f) => !f.read).length }); });
+  socket.on('feedbackMark', (d, cb) => {
+    cb = typeof cb === 'function' ? cb : () => {}; if (!socket.data.admin) return cb({ ok: false, error: 'Not authorised' }); d = d || {};
+    FB.forEach((f) => { if (d.all || f.id === d.id) f.read = d.read !== false; }); saveFB(); cb({ ok: true, unread: FB.filter((f) => !f.read).length });
+  });
+  socket.on('feedbackDel', (d, cb) => {
+    cb = typeof cb === 'function' ? cb : () => {}; if (!socket.data.admin) return cb({ ok: false, error: 'Not authorised' }); d = d || {};
+    if (d.all) FB = []; else FB = FB.filter((f) => f.id !== d.id); saveFB(); cb({ ok: true, unread: FB.filter((f) => !f.read).length });
   });
   socket.on('vipFlag', (d) => {
     const r = rooms.get(socket.data.room), p = r && r.players.get(socket.id);
