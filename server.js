@@ -336,6 +336,15 @@ function applyDamage(r, a, v, wid, head, lunge) {
   }
 }
 
+/* ---- awakening abilities (V18): server checks range, cooldown and team before any damage ---- */
+const ABIL = { surge: { dmg: 22, range: 14, cd: 12, max: 8 }, cannon: { dmg: 55, range: 50, cd: 7, max: 3 }, barrage: { dmg: 7, range: 26, cd: 11, max: 18 }, rocket: { dmg: 40, range: 12, cd: 9, max: 6 }, axe: { dmg: 60, range: 6.5, cd: 5, max: 3 } };
+function abilityDamage(r, a, v, k, amt) {
+  if (v.god || (v.vipUntil && Date.now() < v.vipUntil)) return;
+  v.hp = Math.max(0, v.hp - amt); a.dmg += amt;
+  io.to(r.code).emit('dmg', { t: v.id, a: a.id, hp: v.hp, amt, h: 0, w: k });
+  if (v.hp <= 0) { v.alive = false; v.deaths++; a.kills++; if (a.id !== v.id) lbAdd(a, 'k'); lbAdd(v, 'd'); io.to(r.code).emit('kill', { v: v.id, a: a.id, w: k, h: 0 }); checkRoundEnd(r); }
+}
+
 /* token bucket: allows small network bursts but caps sustained fire rate */
 function allowShot(p, wid) {
   const W = WEAPONS[wid];
@@ -614,6 +623,21 @@ io.on('connection', (socket) => {
     if (!allowShot(a, d.w)) return;
     const head = d.h && d.w !== 'katana';
     applyDamage(r, a, v, d.w, !!head, d.w === 'katana' && !!d.L);
+  });
+
+  socket.on('ab', (d) => {
+    const r = rooms.get(socket.data.room); if (!r || r.phase !== 'live' || !d) return;
+    const a = r.players.get(socket.id), A = ABIL[d.k]; if (!a || !A || !a.alive) return;
+    const now = Date.now(); a.abCd = a.abCd || {}; const used = a.abCd[d.k] || { t: 0, n: 0 };
+    if (d.k === 'barrage') { if (now - used.t > A.cd * 850) { used.t = now; used.n = 0; } if (used.n >= A.max) return; }
+    else { if (now - used.t < A.cd * 850) return; used.t = now; used.n = 0; }
+    const ids = (Array.isArray(d.ids) ? d.ids : []).slice(0, A.max); let n = d.k === 'barrage' ? used.n : 0;
+    for (const id of ids) {
+      const v = r.players.get(id); if (!v || !v.alive || v.id === a.id || v.team === a.team) continue;
+      if (Math.hypot(a.x - v.x, (a.y - v.y) * 0.5, a.z - v.z) > A.range + 4) continue;
+      if (d.k === 'barrage' && n >= A.max) break; n++; abilityDamage(r, a, v, d.k, A.dmg);
+    }
+    if (d.k === 'barrage') used.n = n; a.abCd[d.k] = used;
   });
 
   /* --- server browser --- */
